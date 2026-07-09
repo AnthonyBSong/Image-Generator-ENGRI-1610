@@ -12,6 +12,7 @@ class ImageGenResult:
     iterations: int
     accepted: int
     history: list[float]
+    process_images: list[np.ndarray]
 
 
 def upload_image(file_path: Path, size: tuple[int, int] | None = None) -> np.ndarray:
@@ -72,6 +73,45 @@ def resize_to_same_dimensions(
     if (arr2.shape[1], arr2.shape[0]) != size:
         arr2 = resize_image_array(arr2, size)
     return arr1, arr2
+
+
+def _square_tile(arr: np.ndarray, tile_size: int) -> Image.Image:
+    image = array_to_image(arr)
+    width, height = image.size
+    side = min(width, height)
+    left = (width - side) // 2
+    top = (height - side) // 2
+    image = image.crop((left, top, left + side, top + side))
+    return image.resize((tile_size, tile_size), Image.Resampling.LANCZOS)
+
+
+def save_process_grid(
+    start_image: np.ndarray,
+    process_images: list[np.ndarray],
+    final_image: np.ndarray,
+    target_image: np.ndarray,
+    file_path: Path,
+    *,
+    tile_size: int = 600,
+    gutter: int = 18,
+) -> None:
+    print(f"Saving process grid to {file_path}")
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if len(process_images) != 6:
+        raise ValueError("process_images must contain exactly 6 images.")
+
+    tiles = [start_image] + process_images + [final_image, target_image]
+    grid_size = 3 * tile_size + 4 * gutter
+    grid = Image.new("RGB", (grid_size, grid_size), (248, 248, 246))
+
+    for index, arr in enumerate(tiles):
+        row, col = divmod(index, 3)
+        x = gutter + col * (tile_size + gutter)
+        y = gutter + row * (tile_size + gutter)
+        grid.paste(_square_tile(arr, tile_size), (x, y))
+
+    grid.save(file_path)
 
 
 def euclidean_distance(arr1: np.ndarray, arr2: np.ndarray) -> float:
@@ -196,6 +236,9 @@ def image_gen(
     initial_error = current_error
     accepted = 0
     history = [current_error]
+    snapshot_iterations = [max(1, round(max_iter * step / 7)) for step in range(1, 7)]
+    process_images: list[np.ndarray] = []
+    next_snapshot = 0
 
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -219,11 +262,21 @@ def image_gen(
 
         history.append(current_error)
 
+        while (
+            next_snapshot < len(snapshot_iterations)
+            and iteration >= snapshot_iterations[next_snapshot]
+        ):
+            process_images.append(current.copy())
+            next_snapshot += 1
+
         if save_every is not None and output_dir is not None and iteration % save_every == 0:
             save_image(current, output_dir / f"iteration_{iteration:06d}.png")
 
         if converge and current_error <= max_error:
             break
+
+    while len(process_images) < 6:
+        process_images.append(current.copy())
 
     return ImageGenResult(
         image=current,
@@ -232,6 +285,7 @@ def image_gen(
         iterations=iteration,
         accepted=accepted,
         history=history,
+        process_images=process_images,
     )
 
 
@@ -250,6 +304,7 @@ def show_realtime_generation(
     attempts_per_frame: int = 25,
     display_width: int = 360,
     output_path: Path | None = None,
+    process_output_path: Path | None = None,
 ) -> None:
     import tkinter as tk
     from tkinter import ttk
@@ -274,6 +329,10 @@ def show_realtime_generation(
     iteration = 0
     accepted = 0
     running = False
+    saved = False
+    snapshot_iterations = [max(1, round(max_iter * step / 7)) for step in range(1, 7)]
+    process_images: list[np.ndarray] = []
+    next_snapshot = 0
 
     def display_image(arr: np.ndarray) -> ImageTk.PhotoImage:
         image = array_to_image(arr)
@@ -335,16 +394,37 @@ def show_realtime_generation(
         current_label.configure(image=photo)
         current_label.image = photo
 
+    def padded_process_images() -> list[np.ndarray]:
+        images = [image.copy() for image in process_images]
+        while len(images) < 6:
+            images.append(current.copy())
+        return images
+
+    def save_outputs() -> None:
+        nonlocal saved
+        if saved:
+            return
+        saved = True
+        if output_path is not None:
+            save_image(current, output_path)
+        if process_output_path is not None:
+            save_process_grid(
+                start_image,
+                padded_process_images(),
+                current,
+                target,
+                process_output_path,
+            )
+
     def stop(reason: str) -> None:
         nonlocal running
         running = False
         run_button.configure(state="normal")
         status_var.set(reason)
-        if output_path is not None:
-            save_image(current, output_path)
+        save_outputs()
 
     def run_batch() -> None:
-        nonlocal current, current_error, iteration, accepted
+        nonlocal current, current_error, iteration, accepted, next_snapshot
         if not running:
             return
 
@@ -375,6 +455,13 @@ def show_realtime_generation(
                 accepted += 1
                 changed = True
 
+            while (
+                next_snapshot < len(snapshot_iterations)
+                and iteration >= snapshot_iterations[next_snapshot]
+            ):
+                process_images.append(current.copy())
+                next_snapshot += 1
+
         update_stats()
         if changed:
             update_current_image()
@@ -389,9 +476,14 @@ def show_realtime_generation(
         status_var.set("Running")
         run_batch()
 
+    def close_window() -> None:
+        save_outputs()
+        root.destroy()
+
     run_button = ttk.Button(button_frame, text="Run", command=start_running)
     run_button.grid(row=0, column=0, padx=(0, 6))
-    ttk.Button(button_frame, text="Close", command=root.destroy).grid(row=0, column=1)
+    ttk.Button(button_frame, text="Close", command=close_window).grid(row=0, column=1)
+    root.protocol("WM_DELETE_WINDOW", close_window)
 
     update_stats()
     root.mainloop()
@@ -425,6 +517,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--save-every", type=int)
     parser.add_argument("--frames-dir", type=Path)
+    parser.add_argument(
+        "--process-output",
+        type=Path,
+        help="Process grid path. Defaults to process.png next to the generated output.",
+    )
     parser.add_argument("--gui", action="store_true", help="Show live Tkinter visualization.")
     parser.add_argument(
         "--attempts-per-frame",
@@ -452,6 +549,8 @@ def main() -> None:
         start = upload_image(args.start)
         start, target = resize_to_same_dimensions(start, target, size=size)
 
+    process_output = args.process_output or args.output.with_name("process.png")
+
     if args.gui:
         show_realtime_generation(
             start,
@@ -466,6 +565,7 @@ def main() -> None:
             seed=args.seed,
             attempts_per_frame=args.attempts_per_frame,
             output_path=args.output,
+            process_output_path=process_output,
         )
     else:
         result = image_gen(
@@ -483,12 +583,20 @@ def main() -> None:
             output_dir=args.frames_dir,
         )
         save_image(result.image, args.output)
+        save_process_grid(
+            start,
+            result.process_images,
+            result.image,
+            target,
+            process_output,
+        )
         print(
             "Done: "
             f"initial_error={result.initial_error:.6f}, "
             f"final_error={result.final_error:.6f}, "
             f"iterations={result.iterations}, "
-            f"accepted={result.accepted}"
+            f"accepted={result.accepted}, "
+            f"process_output={process_output}"
         )
 
 
